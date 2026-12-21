@@ -1696,19 +1696,6 @@ inline int count_trailing_zeros(unsigned long long x) {
 #endif
 }
 
-inline int popcount(unsigned long long x) {
-#if defined(__GNUC__) || defined(__clang__)
-  return __builtin_popcountll(x);
-#else
-  int n = 0;
-  while (x) {
-    x &= (x - 1);
-    ++n;
-  }
-  return n;
-#endif
-}
-
 // Returns the index (relative to buffer) of the first occurrence of `a` or
 // `b` within buffer[start, end), or `end` if neither appears. Scans 16 bytes
 // at a time with SSE2/NEON where available, otherwise falls back to a plain
@@ -1754,90 +1741,238 @@ __CSV2_FORCE_INLINE__ size_t find_first_of_two(const char *buffer, size_t start,
   return end;
 }
 
-// Returns the number of occurrences of `needle` in buffer[start, end).
-// Used to cheaply check quote parity over a whole row in one bulk pass,
-// rather than repeatedly scanning between every individual quote.
-__CSV2_FORCE_INLINE__ size_t count_char(const char *buffer, size_t start, size_t end, char needle) {
-  size_t count = 0;
-  size_t i = start;
-#if defined(__CSV2_HAS_SSE2__) || defined(__CSV2_HAS_NEON__)
-  if (end - start >= 16) {
-#endif
-#if defined(__CSV2_HAS_SSE2__)
-  const __m128i vneedle = _mm_set1_epi8(needle);
-  for (; i + 16 <= end; i += 16) {
-    const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i *>(buffer + i));
-    const __m128i eq = _mm_cmpeq_epi8(chunk, vneedle);
-    count += static_cast<size_t>(popcount(static_cast<unsigned int>(_mm_movemask_epi8(eq))));
+// Quote handling follows RFC 4180's field-start rule, the same way in the row
+// scanner (find_unquoted_newline) and in the cell iterator:
+//
+// - A quote opens a quoted field only as the first character of a field: at
+//   the start of a row or right after a delimiter. Spaces and tabs (unless one
+//   of them is the delimiter) may precede it, for files written as
+//   `1, "a,b"`; the trim policy then decides whether they are kept.
+// - Inside a quoted field, "" is an escaped quote, and delimiters and
+//   newlines are ordinary content: a quoted field may span several lines.
+// - Any other quote closes the quoted field. RFC 4180 requires a delimiter,
+//   a line break or the end of the buffer after it. If something else
+//   follows (malformed input such as `"a"b,c`), that text up to the next
+//   delimiter or line break stays in the same cell, as ordinary content.
+// - A quote anywhere else, e.g. `x"y` or the text after a closing quote, is
+//   an ordinary character. It never opens a quoted field, so a stray quote
+//   cannot make a cell run past the end of its line.
+
+// Returns true if the quote at `pos` starts a field of the row that begins
+// at `row_start`, i.e. only spaces or tabs separate it from the row start or
+// from the preceding delimiter.
+__CSV2_FORCE_INLINE__ bool is_field_start(const char *buffer, size_t row_start, size_t pos,
+                                          char delim) {
+  while (pos > row_start) {
+    const char c = buffer[pos - 1];
+    if (c == delim)
+      return true;
+    if (c != ' ' && c != '\t')
+      return false;
+    --pos;
   }
-#elif defined(__CSV2_HAS_NEON__)
-  const uint8x16_t vneedle = vdupq_n_u8(static_cast<uint8_t>(needle));
-  for (; i + 16 <= end; i += 16) {
-    const uint8x16_t chunk = vld1q_u8(reinterpret_cast<const uint8_t *>(buffer + i));
-    const uint8x16_t eq = vceqq_u8(chunk, vneedle);
-    const uint64_t lo = vgetq_lane_u64(vreinterpretq_u64_u8(eq), 0);
-    const uint64_t hi = vgetq_lane_u64(vreinterpretq_u64_u8(eq), 1);
-    // Each matching lane is a full 0xFF (8 set bits), so popcount/8 gives
-    // the number of matching lanes in that half.
-    count += (static_cast<size_t>(popcount(lo)) + static_cast<size_t>(popcount(hi))) / 8;
-  }
-#endif
-#if defined(__CSV2_HAS_SSE2__) || defined(__CSV2_HAS_NEON__)
-  }
-#endif
-  for (; i < end; i++) {
-    if (buffer[i] == needle)
-      ++count;
-  }
-  return count;
+  return true;
 }
 
+inline size_t find_newline(const char *buffer, size_t start, size_t end) {
+  const void *ptr = memchr(buffer + start, '\n', end - start);
+  return ptr ? static_cast<size_t>(static_cast<const char *>(ptr) - buffer) : end;
+}
+
+#if defined(__CSV2_HAS_SSE2__) ||                                                         \
+    (defined(__CSV2_HAS_NEON__) && (defined(__aarch64__) || defined(_M_ARM64)))
+#define __CSV2_HAS_BLOCK_MASKS__ 1
+// Bit masks of the quotes, delimiters and line feeds among the 64 bytes at
+// `p`: byte k is bit k.
+struct block_masks {
+  unsigned long long quote, delim, lf;
+
+  __CSV2_FORCE_INLINE__ block_masks(const char *p, char q, char d) {
+#if defined(__CSV2_HAS_SSE2__)
+    const __m128i vq = _mm_set1_epi8(q), vd = _mm_set1_epi8(d), vl = _mm_set1_epi8('\n');
+    quote = delim = lf = 0;
+    for (int k = 0; k < 4; ++k) {
+      const __m128i c = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + 16 * k));
+      const int shift = 16 * k;
+      quote |= to_mask(_mm_cmpeq_epi8(c, vq)) << shift;
+      delim |= to_mask(_mm_cmpeq_epi8(c, vd)) << shift;
+      lf |= to_mask(_mm_cmpeq_epi8(c, vl)) << shift;
+    }
+  }
+
+  // The spaces and tabs among the 64 bytes at `p`.
+  static __CSV2_FORCE_INLINE__ unsigned long long blanks(const char *p) {
+    const __m128i vs = _mm_set1_epi8(' '), vt = _mm_set1_epi8('\t');
+    unsigned long long blank = 0;
+    for (int k = 0; k < 4; ++k) {
+      const __m128i c = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + 16 * k));
+      blank |= to_mask(_mm_or_si128(_mm_cmpeq_epi8(c, vs), _mm_cmpeq_epi8(c, vt))) << (16 * k);
+    }
+    return blank;
+  }
+
+  static __CSV2_FORCE_INLINE__ unsigned long long to_mask(__m128i eq) {
+    return static_cast<unsigned int>(_mm_movemask_epi8(eq));
+  }
+#else
+    uint8x16_t c[4];
+    for (int k = 0; k < 4; ++k)
+      c[k] = vld1q_u8(reinterpret_cast<const uint8_t *>(p + 16 * k));
+    uint8x16_t eq[4];
+    for (int k = 0; k < 4; ++k)
+      eq[k] = vceqq_u8(c[k], vdupq_n_u8(static_cast<uint8_t>(q)));
+    quote = to_mask(eq);
+    for (int k = 0; k < 4; ++k)
+      eq[k] = vceqq_u8(c[k], vdupq_n_u8(static_cast<uint8_t>(d)));
+    delim = to_mask(eq);
+    for (int k = 0; k < 4; ++k)
+      eq[k] = vceqq_u8(c[k], vdupq_n_u8(static_cast<uint8_t>('\n')));
+    lf = to_mask(eq);
+  }
+
+  // The spaces and tabs among the 64 bytes at `p`.
+  static __CSV2_FORCE_INLINE__ unsigned long long blanks(const char *p) {
+    uint8x16_t eq[4];
+    for (int k = 0; k < 4; ++k) {
+      const uint8x16_t c = vld1q_u8(reinterpret_cast<const uint8_t *>(p + 16 * k));
+      eq[k] = vorrq_u8(vceqq_u8(c, vdupq_n_u8(static_cast<uint8_t>(' '))),
+                       vceqq_u8(c, vdupq_n_u8(static_cast<uint8_t>('\t'))));
+    }
+    return to_mask(eq);
+  }
+
+  static __CSV2_FORCE_INLINE__ unsigned long long to_mask(const uint8x16_t (&eq)[4]) {
+    static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128,
+                                        1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t w = vld1q_u8(weights);
+    uint8x16_t sum = vpaddq_u8(vpaddq_u8(vandq_u8(eq[0], w), vandq_u8(eq[1], w)),
+                               vpaddq_u8(vandq_u8(eq[2], w), vandq_u8(eq[3], w)));
+    sum = vpaddq_u8(sum, sum);
+    return vgetq_lane_u64(vreinterpretq_u64_u8(sum), 0);
+  }
+#endif
+
+  // Bit k of the result is the XOR of bits 0..k of x: for a quote mask, set
+  // where an odd number of quotes has been seen so far, this one included.
+  static __CSV2_FORCE_INLINE__ unsigned long long prefix_xor(unsigned long long x) {
+    x ^= x << 1;
+    x ^= x << 2;
+    x ^= x << 4;
+    x ^= x << 8;
+    x ^= x << 16;
+    x ^= x << 32;
+    return x;
+  }
+};
+#endif
+
 // Returns the index of the first '\n' in buffer[start, end) that is not
-// inside an (unescaped) quoted field, or `end` if there is none. A row must
-// not be split in the middle of a quoted field that spans multiple physical
-// lines, so RowIterator uses this instead of a plain memchr for '\n'.
+// inside a quoted field, or `end` if there is none. `start` must be the start
+// of a row. A row must not be split in the middle of a quoted field that
+// spans multiple physical lines, so RowIterator uses this instead of a plain
+// memchr for '\n'.
 //
-// Fast path: find the next '\n' with a plain (single-needle) memchr, then
-// check in one bulk pass whether an even or odd number of quotes precede it
-// -- an odd count means that candidate falls inside an open quote. Escaped
-// "" pairs always contribute an even number of quotes, so this parity check
-// is correct without tracking escape state. This avoids repeatedly invoking
-// a two-needle scan at every quote boundary, which regresses heavily-quoted
-// data (gaps between quotes are often shorter than one SIMD chunk); the
-// careful fallback below only runs for a row that genuinely has a quoted
-// multi-line field.
-inline size_t find_unquoted_newline(const char *buffer, size_t start, size_t end, char quote) {
-  size_t search_from = start;
-  while (true) {
-    const char *ptr =
-        static_cast<const char *>(memchr(buffer + search_from, '\n', end - search_from));
-    if (!ptr)
-      return end;
-    const size_t candidate = static_cast<size_t>(ptr - buffer);
-    if (count_char(buffer, start, candidate, quote) % 2 == 0)
-      return candidate;
-    // Candidate falls inside an open quote: carefully scan forward to find
-    // where that quoted field actually closes, then resume the cheap search
-    // just past it.
-    bool quote_opened = true;
-    size_t i = candidate + 1;
-    while (i < end) {
-      if (buffer[i] != quote) {
-        ++i;
-        continue;
-      }
-      if (i + 1 < end && buffer[i + 1] == quote) {
-        i += 2; // escaped pair, stays open
-      } else {
-        quote_opened = false;
-        ++i;
-        break;
+// Fast path: find the next '\n', then check whether the line before it has
+// any quote at all.
+//
+// A line with quotes is then read 64 bytes at a time. In well-formed CSV the
+// quotes alternate between opening and closing a field (an escaped "" closes
+// and reopens it), so the quoted parts of a block follow from the parity of
+// the quotes before each byte. That holds as long as every quote that would
+// open a field is at a field start, i.e. follows the start of the row or a
+// delimiter (possibly with spaces or tabs in between), or the closing quote
+// of an escaped pair. A block where one does not (a stray quote) is read one
+// byte at a time with the rules above instead.
+inline size_t find_unquoted_newline(const char *buffer, size_t start, size_t end, char quote,
+                                    char delim) {
+  const size_t newline = find_newline(buffer, start, end);
+  size_t i = find_first_of_two(buffer, start, newline, quote, quote);
+  if (i >= newline)
+    return newline;
+
+  // buffer[i] is the first quote of the row, outside any quoted field.
+  bool quoted = false;
+  // A quote at i would be at a field start (is_field_start).
+  bool field_start = is_field_start(buffer, start, i, delim);
+  // A quote at i could open a field: it is at a field start or buffer[i - 1]
+  // is a quote that closed one.
+  bool may_open = field_start;
+  // buffer[i - 1] is a quote that closed a field.
+  bool after_closing_quote = false;
+
+  // Reads buffer[i, stop) one byte at a time; returns true if i is the
+  // newline that ends the row. An escaped pair may move i to stop + 1.
+  auto read_bytes = [&](size_t stop) -> bool {
+    if (!quoted && after_closing_quote && i < end && buffer[i] == quote) {
+      // second quote of an escaped pair that straddles the previous block
+      quoted = true;
+      ++i;
+    }
+    for (; i < stop; ++i) {
+      const char c = buffer[i];
+      if (c == '\n') {
+        if (!quoted)
+          return true;
+      } else if (c == quote) {
+        if (quoted) {
+          if (i + 1 < end && buffer[i + 1] == quote)
+            ++i; // escaped pair, the field stays open
+          else
+            quoted = false;
+        } else if (is_field_start(buffer, start, i, delim)) {
+          quoted = true;
+        }
       }
     }
-    if (quote_opened) // ran off the end still inside an open quote
-      return end;
-    search_from = i;
+    // Escaped pairs are consumed whole above, so buffer[i - 1] is never a
+    // closing quote with another quote at i.
+    field_start = may_open = is_field_start(buffer, start, i, delim);
+    after_closing_quote = false;
+    return false;
+  };
+
+#if defined(__CSV2_HAS_BLOCK_MASKS__)
+  while (i + 64 <= end) {
+    const block_masks m(buffer + i, quote, delim);
+    // Set inside quoted parts, and on the quotes that open them.
+    const unsigned long long inside =
+        block_masks::prefix_xor(m.quote) ^ (quoted ? ~0ull : 0ull);
+    const unsigned long long opens = m.quote & inside;
+    unsigned long long before_field = m.delim;
+    unsigned long long bad = opens & ~(((before_field | m.quote) << 1) | (may_open ? 1ull : 0ull));
+    if (bad) {
+      // Spaces and tabs may separate a field start from its opening quote:
+      // the carry of the addition runs through each run of blanks that
+      // begins at a field start.
+      const unsigned long long blank = block_masks::blanks(buffer + i) & ~m.delim;
+      const unsigned long long starts = (m.delim << 1) | (field_start ? 1ull : 0ull);
+      before_field |= blank & ~(blank + (starts & blank));
+      bad &= ~(before_field << 1);
+    }
+    const unsigned long long row_end = m.lf & ~inside;
+    if (!bad) {
+      if (row_end)
+        return i + static_cast<size_t>(count_trailing_zeros(row_end));
+      quoted = inside >> 63;
+      // If the blanks were not needed, a run of them that ends the block is
+      // not marked as following a field start. A quote after it in the next
+      // block then takes the byte path, which is slower but still correct.
+      field_start = before_field >> 63;
+      may_open = (before_field | m.quote) >> 63;
+      after_closing_quote = !quoted && (m.quote >> 63);
+      i += 64;
+      continue;
+    }
+    // The bytes before the first bad quote are read correctly.
+    if (row_end & ((bad & (~bad + 1)) - 1))
+      return i + static_cast<size_t>(count_trailing_zeros(row_end));
+    if (read_bytes(i + 64))
+      return i;
   }
+#endif
+  if (read_bytes(end))
+    return i;
+  return end;
 }
 
 // If the byte immediately before `end` is a '\r', returns end - 1 so that a
@@ -2011,30 +2146,17 @@ public:
         cell.start_ = current_;
         cell.end_ = end_;
 
+        // See the quote rules above find_unquoted_newline: only a quote at the
+        // start of the field, after optional spaces or tabs, opens a quoted
+        // field.
         size_t i = current_;
-        while (i < end_) {
-          const char c = buffer_[i];
-          if (c == delimiter::value) {
-            // actual delimiter: end of cell
-            cell.end_ = i;
-            cell.escaped_ = escaped;
-            next_ = i + 1;
-            return cell;
-          }
-          if (c != quote_character::value) {
-            // Plain content: jump ahead in bulk (vectorized where available)
-            // to the next delimiter or quote instead of inspecting every byte
-            // in between one at a time. Cheap to skip entirely when the very
-            // next byte is already special (e.g. quote-first fields), so this
-            // never costs anything on data that can't benefit from it.
-            i = detail::find_first_of_two(buffer_, i + 1, end_, delimiter::value,
-                                           quote_character::value);
-            continue;
-          }
-
-          // Opening quote: quoted fields are typically short, so a plain
-          // scalar scan (no function-call/vector-setup overhead) is used here
-          // instead of another vectorized search.
+        while (i < end_ && (buffer_[i] == ' ' || buffer_[i] == '\t') &&
+               buffer_[i] != delimiter::value)
+          ++i;
+        if (i < end_ && buffer_[i] == quote_character::value) {
+          // Quoted fields are typically short, so a plain scalar scan (no
+          // function-call/vector-setup overhead) is used here instead of a
+          // vectorized search.
           ++i;
           for (; i < end_; i++) {
             if (buffer_[i] != quote_character::value)
@@ -2050,6 +2172,22 @@ public:
               break;
             }
           }
+        } else {
+          i = current_;
+        }
+
+        // Unquoted content, or what follows a closing quote: quotes are
+        // ordinary characters here, so jump ahead in bulk (vectorized where
+        // available) to the next delimiter. A closing quote is normally
+        // followed by the delimiter itself: no need to set up a search.
+        if (i < end_ && buffer_[i] != delimiter::value)
+          i = detail::find_first_of_two(buffer_, i + 1, end_, delimiter::value,
+                                         delimiter::value);
+        if (i < end_) {
+          cell.end_ = i;
+          cell.escaped_ = escaped;
+          next_ = i + 1;
+          return cell;
         }
         // Reached the end of the row's content with no trailing delimiter found:
         // this is the last cell and no further (empty) cell follows.
@@ -2104,7 +2242,8 @@ public:
       result.end_ = end_;
 
       const size_t newline_pos =
-          detail::find_unquoted_newline(buffer_, start_, buffer_size_, quote_character::value);
+          detail::find_unquoted_newline(buffer_, start_, buffer_size_, quote_character::value,
+                                        delimiter::value);
       if (newline_pos < buffer_size_) {
         end_ = detail::trim_trailing_cr(buffer_, start_, newline_pos);
         result.end_ = end_;
@@ -2152,7 +2291,8 @@ private:
   std::pair<size_t, size_t> header_indices_() const {
     size_t start = 0, end = 0;
 
-    const size_t newline_pos = detail::find_unquoted_newline(buffer_, start, buffer_size_, quote_character::value);
+    const size_t newline_pos = detail::find_unquoted_newline(buffer_, start, buffer_size_,
+                                                             quote_character::value, delimiter::value);
     if (newline_pos < buffer_size_)
       end = newline_pos;
     return {start, end};
@@ -2167,7 +2307,8 @@ public:
     result.start_ = start;
     result.end_ = end;
 
-    const size_t newline_pos = detail::find_unquoted_newline(buffer_, start, buffer_size_, quote_character::value);
+    const size_t newline_pos = detail::find_unquoted_newline(buffer_, start, buffer_size_,
+                                                             quote_character::value, delimiter::value);
     if (newline_pos < buffer_size_) {
       end = detail::trim_trailing_cr(buffer_, start, newline_pos);
       result.end_ = end;
@@ -2190,7 +2331,8 @@ public:
       ++result;
 
     for (size_t pos = 0; pos < buffer_size_;) {
-      const size_t newline_pos = detail::find_unquoted_newline(buffer_, pos, buffer_size_, quote_character::value);
+      const size_t newline_pos = detail::find_unquoted_newline(buffer_, pos, buffer_size_,
+                                                               quote_character::value, delimiter::value);
       if (newline_pos >= buffer_size_)
         break;
       if (not (ignore_empty_lines
